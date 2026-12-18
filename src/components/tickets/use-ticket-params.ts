@@ -75,26 +75,31 @@ export type TicketParamsPatch = Partial<
 export function useTicketParams() {
   const searchParams = useSearchParams()
   const pathname = usePathname()
+  // Key on the serialized query string, not the ReadonlyURLSearchParams
+  // instance: a server-action RSC refresh hands back a fresh object for the
+  // same URL, which would otherwise invalidate filters and live motion scopes.
+  const search = searchParams.toString()
 
   const params = useMemo<TicketParams>(() => {
-    const view = searchParams.get("view")
-    const lane = searchParams.get("lane")
+    const current = new URLSearchParams(search)
+    const view = current.get("view")
+    const lane = current.get("lane")
     return {
       view: (TICKET_VIEWS as readonly string[]).includes(view ?? "")
         ? (view as TicketsView)
         : DEFAULT_VIEW,
-      statuses: parseListParam(searchParams.get("status"), TICKET_STATUSES),
-      priorities: parseListParam(searchParams.get("priority"), PRIORITY_FILTERS),
-      milestone: searchParams.get("milestone")?.trim() || null,
-      kinds: parseListParam(searchParams.get("kind"), TICKET_KINDS),
-      models: parseFreeListParam(searchParams.get("model")),
-      blockers: parseBlockerParam(searchParams.get("blockers")),
-      q: searchParams.get("q") ?? "",
-      ticket: searchParams.get("ticket")?.trim() || null,
+      statuses: parseListParam(current.get("status"), TICKET_STATUSES),
+      priorities: parseListParam(current.get("priority"), PRIORITY_FILTERS),
+      milestone: current.get("milestone")?.trim() || null,
+      kinds: parseListParam(current.get("kind"), TICKET_KINDS),
+      models: parseFreeListParam(current.get("model")),
+      blockers: parseBlockerParam(current.get("blockers")),
+      q: current.get("q") ?? "",
+      ticket: current.get("ticket")?.trim() || null,
       lane: isTicketStatus(lane) ? lane : "in_progress",
-      sort: parseSortParam(searchParams.get("sort")),
+      sort: parseSortParam(current.get("sort")),
     }
-  }, [searchParams])
+  }, [search])
 
   const setParams = useCallback(
     (patch: TicketParamsPatch, options: { push?: boolean } = {}) => {

@@ -53,6 +53,16 @@ export function isRecentKeyboardIntent(now: number, withinMs = KEYBOARD_CAUSE_MS
   return isKeyboardIntent() && now - lastKeyAt <= withinMs
 }
 
+/**
+ * Refreshes the keyboard-cause clock right before applying the result of a
+ * keyboard-started save or delete, so a slow server round trip (past
+ * `KEYBOARD_CAUSE_MS`) still lands without gliding. Does nothing if the user
+ * switched to a pointer meanwhile.
+ */
+export function markKeyboardCause(): void {
+  if (isKeyboardIntent()) lastKeyAt = performance.now()
+}
+
 export function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&

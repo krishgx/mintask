@@ -29,21 +29,32 @@ export const getSession = cache(async (): Promise<AuthSession | null> => {
   return getAuth().api.getSession({ headers: requestHeaders })
 })
 
+/*
+ * The three helpers below resolve the user the same way: a valid session
+ * wins; with no valid session (missing, invalid, expired or revoked), local
+ * development falls back to the dev bypass (see dev-bypass.ts). Errors from
+ * the session lookup itself are not caught.
+ */
+
 /**
  * For server actions: the signed-in user id, or throws UnauthorizedError.
  * Skips the session cookie cache and checks the database, so a revoked
- * session (sign out elsewhere, password reset) cannot write data.
+ * session (sign out elsewhere, password reset) cannot write data. Disables
+ * cookie-cache refresh so Better Auth's `nextCookies` plugin does not call
+ * `cookies().set()` on every server action, which would make Next.js
+ * revalidate the router cache on every read/write action; page loads and
+ * `useSession` still roll the session and cookie cache forward.
  */
 export async function requireUserId(): Promise<string> {
-  const bypassUserId = devBypassUserId()
-  if (bypassUserId) return bypassUserId
   const requestHeaders = await headers()
   const session = await getAuth().api.getSession({
     headers: requestHeaders,
-    query: { disableCookieCache: true },
+    query: { disableCookieCache: true, disableRefresh: true },
   })
-  if (!session) throw new UnauthorizedError()
-  return session.user.id
+  if (session) return session.user.id
+  const bypassUserId = devBypassUserId()
+  if (bypassUserId) return bypassUserId
+  throw new UnauthorizedError()
 }
 
 /**
@@ -54,11 +65,11 @@ export async function requireUserId(): Promise<string> {
  * `requireUserId`.
  */
 export async function requireReadUserId(): Promise<string> {
+  const session = await getSession()
+  if (session) return session.user.id
   const bypassUserId = devBypassUserId()
   if (bypassUserId) return bypassUserId
-  const session = await getSession()
-  if (!session) throw new UnauthorizedError()
-  return session.user.id
+  throw new UnauthorizedError()
 }
 
 /**
@@ -66,13 +77,11 @@ export async function requireReadUserId(): Promise<string> {
  * person back to `path` afterwards.
  */
 export async function requirePageUserId(path: string): Promise<string> {
+  const session = await getSession()
+  if (session) return session.user.id
   const bypassUserId = devBypassUserId()
   if (bypassUserId) return bypassUserId
-  const session = await getSession()
-  if (!session) {
-    redirect(`/sign-in?redirect=${encodeURIComponent(safeRedirectPath(path))}`)
-  }
-  return session.user.id
+  redirect(`/sign-in?redirect=${encodeURIComponent(safeRedirectPath(path))}`)
 }
 
 /**

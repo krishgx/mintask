@@ -1,25 +1,32 @@
 import { readdirSync, rmSync } from "node:fs"
 import { join } from "node:path"
-import { neon, neonConfig } from "@neondatabase/serverless"
-import { retryingFetch } from "../../src/db/retrying-fetch"
+import { neon } from "@neondatabase/serverless"
 
-// Same network-blip retry as the app's shared client (src/db/index.ts).
-neonConfig.fetchFunction = retryingFetch
+import { sweepStale } from "../test-users"
 
 /*
- * Safety net for killed runs: removes e2e projects, worker API keys, keys
- * seeded or issued for e2e machines, and e2e browser logins of the dev user
- * that are older than 10 minutes, so a run going on in parallel in another
- * terminal is never disturbed. Only rows carrying the e2e markers are
- * touched; projects cascade to their tickets and notes.
+ * Safety net for killed runs: removes `test_` users (each test's own user,
+ * see fixtures.ts) and everything they own when older than 10 minutes, so a
+ * run going on in parallel in another terminal is never disturbed.
  */
 export default async function globalSetup() {
   removeFinishedRunFolders()
   const url = process.env.DATABASE_URL
+  if (!url) throw new Error("DATABASE_URL must be set; run through `npm run test:e2e`.")
+  await sweepStale()
+  await sweepDevUserLeftovers(url)
+}
+
+/*
+ * Before tests had their own users they ran as the dev user (DEV_AUTH_USER_ID).
+ * Removes e2e projects, worker API keys, keys seeded or issued for e2e
+ * machines, and e2e browser logins of the dev user left by those runs, older
+ * than 10 minutes. Only rows carrying the e2e markers are touched; projects
+ * cascade to their tickets and notes. Kept one more release, then removed.
+ */
+async function sweepDevUserLeftovers(url: string) {
   const userId = process.env.DEV_AUTH_USER_ID?.trim()
-  if (!url || !userId) {
-    throw new Error("DATABASE_URL and DEV_AUTH_USER_ID must be set; run through `npm run test:e2e`.")
-  }
+  if (!userId) return
   const sql = neon(url)
   await sql.transaction([
     sql`delete from projects where user_id = ${userId} and starts_with(name, '[e2e] ')

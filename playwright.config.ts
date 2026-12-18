@@ -1,11 +1,11 @@
 import { defineConfig, devices } from "@playwright/test"
 
 /*
- * Browser tests against the local dev server (port 3002, or E2E_PORT). Local
- * dev signs every request in as DEV_AUTH_USER_ID, a real account, so each test
- * makes its own uniquely keyed project and deletes it (see tests/e2e/fixtures.ts).
- * Run with `npm run test:e2e`, which loads .env.development.local; it reuses a
- * running dev server on that port or starts one.
+ * Browser tests against the local dev server (port 3002, or E2E_PORT). Each
+ * test signs in as its own throwaway `test_` user and deletes everything it
+ * owns afterwards (see tests/e2e/fixtures.ts). Run with `npm run test:e2e`,
+ * which loads .env.development.local; it reuses a running dev server on that
+ * port or starts one.
  */
 const port = Number(process.env.E2E_PORT ?? 3002)
 process.env.E2E_BASE_URL = `http://localhost:${port}`
