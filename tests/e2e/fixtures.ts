@@ -1,21 +1,23 @@
-import { createHash, randomBytes, randomInt } from "node:crypto"
-import fs from "node:fs"
-import os from "node:os"
-import path from "node:path"
+import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto"
 
 import { neon, neonConfig } from "@neondatabase/serverless"
-import { test as base, expect, type APIRequestContext } from "@playwright/test"
+import { test as base, expect, type APIRequestContext, type BrowserContext } from "@playwright/test"
+import { hashPassword } from "better-auth/crypto"
 import { retryingFetch } from "../../src/db/retrying-fetch"
+import { sweep, TEST_USER_PREFIX } from "../test-users"
 
 // Same network-blip retry as the app's shared client (src/db/index.ts).
 neonConfig.fetchFunction = retryingFetch
 
 /*
- * Browser tests run as the local dev user (DEV_AUTH_USER_ID), a real account.
- * To stay isolated and parallel-safe:
- * - each worker adds a temporary API key for that user and removes it after;
- * - each test gets its own project with a random key, named with the
- *   E2E_PREFIX marker, created through the public API and deleted after.
+ * Every browser test runs as its own throwaway user, never a real account:
+ * - before the test opens any page, a fresh `test_<run id>_<uuid>` user with
+ *   a verified email and a password is created and the browser context signs
+ *   in through the app's email sign-in, so it holds a real session cookie;
+ * - the `api` request context acts as that user through its own API key, so
+ *   projects and tickets seeded through the public API belong to it;
+ * - after the test (pages closed, projects deleted), everything the user
+ *   owns is deleted and then the user, with its sessions and accounts.
  * Rows left by a killed run are swept by `global-setup.ts`.
  * Every test also fails if any page logged a console error or threw.
  */
@@ -46,8 +48,21 @@ export type SeedTicket = {
 
 export type TestProject = { key: string; name: string }
 
-type WorkerFixtures = { api: APIRequestContext }
+export type TestUser = {
+  /** `test_<run id>_<uuid>`. */
+  id: string
+  /** `E2E <first 8 characters of the uuid>`, shown in the app's user menu. */
+  name: string
+  /** `<id>@example.test`. */
+  email: string
+  password: string
+}
+
 type TestFixtures = {
+  /** This test's own signed-in user; deleted with everything it owns after the test. */
+  testUser: TestUser
+  /** Calls the public API (`/api/v1`) as the test user, through its own API key. */
+  api: APIRequestContext
   /** Creates a fresh project (optionally with tickets) that is deleted after the test. */
   makeProject: (tickets?: SeedTicket[]) => Promise<TestProject>
   /** Changes a seeded ticket's status through the API, as `mt move` does. */
@@ -74,60 +89,6 @@ export function sql() {
   return neon(url)
 }
 
-export function devUserId() {
-  const id = process.env.DEV_AUTH_USER_ID?.trim()
-  if (!id) throw new Error("DEV_AUTH_USER_ID is not set; run through `npm run test:e2e`.")
-  return id
-}
-
-// One lock for this machine, so runs on other ports (worktrees) wait too:
-// they all share the one dev user.
-const LIMITS_LOCK = path.join(os.tmpdir(), "mintask-e2e-dev-user-limits.lock")
-
-/** True when the lock's holder is gone: its process died, or it never wrote its pid. */
-function limitsLockIsStale() {
-  try {
-    const pid = Number(fs.readFileSync(path.join(LIMITS_LOCK, "pid"), "utf8"))
-    process.kill(pid, 0)
-    return false
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === "ESRCH") return true
-    if (code === "ENOENT") {
-      // Between mkdir and the pid write, or a holder killed right there.
-      const made = fs.statSync(LIMITS_LOCK, { throwIfNoEntry: false })
-      return made !== undefined && Date.now() - made.mtimeMs > 30_000
-    }
-    return false
-  }
-}
-
-/**
- * Holds the dev user's per-user limits (wrong-code tries, the 20-key cap) for
- * one test file at a time, across workers and runs. `--repeat-each` and
- * parallel workers would otherwise run two such files at once, and one
- * file's filler keys or wrong codes would trip the other. Call it in
- * `beforeAll` and call the returned release in `afterAll`.
- */
-export async function lockDevUserLimits(waitMs: number): Promise<() => void> {
-  const deadline = Date.now() + waitMs
-  for (;;) {
-    try {
-      fs.mkdirSync(LIMITS_LOCK)
-      fs.writeFileSync(path.join(LIMITS_LOCK, "pid"), String(process.pid))
-      return () => fs.rmSync(LIMITS_LOCK, { recursive: true, force: true })
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-    }
-    if (limitsLockIsStale()) {
-      fs.rmSync(LIMITS_LOCK, { recursive: true, force: true })
-      continue
-    }
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${LIMITS_LOCK}`)
-    await new Promise((resolve) => setTimeout(resolve, 250))
-  }
-}
-
 function randomKey() {
   return Array.from({ length: 6 }, () => String.fromCharCode(65 + randomInt(26))).join("")
 }
@@ -137,30 +98,93 @@ function ticketPath(projectKey: string, ref: string) {
   return `/api/v1/tickets/${encodeURIComponent(`${projectKey}:${ref}`)}`
 }
 
-export const test = base.extend<TestFixtures, WorkerFixtures>({
-  api: [
-    // The fixture callback is named `provide`, not `use`, so the React hooks lint rule leaves it alone.
-    async ({ playwright }, provide, workerInfo) => {
-      const key = `mt_${randomBytes(32).toString("base64url")}`
-      const db = sql()
-      const [row] = await db`
-        insert into api_keys (user_id, name, prefix, hash)
-        values (${devUserId()}, ${`e2e worker ${workerInfo.workerIndex}`}, ${key.slice(0, 8)},
-                ${createHash("sha256").update(key).digest("hex")})
-        returning id`
-      const api = await playwright.request.newContext({
-        baseURL: process.env.E2E_BASE_URL,
-        extraHTTPHeaders: { authorization: `Bearer ${key}` },
-      })
-      try {
-        await provide(api)
-      } finally {
-        await api.dispose()
-        await db`delete from api_keys where id = ${row.id}`
-      }
-    },
-    { scope: "worker" },
-  ],
+function baseUrl() {
+  const url = process.env.E2E_BASE_URL
+  if (!url) throw new Error("E2E_BASE_URL is not set; run through `npm run test:e2e`.")
+  return url
+}
+
+/**
+ * Signs a browser context in as the user through the app's email sign-in, so
+ * the session cookie lands in the context. The `context` fixture does this
+ * for every test; call it for a context a test makes itself.
+ */
+export async function signIn(context: BrowserContext, user: TestUser) {
+  const origin = baseUrl()
+  const res = await context.request.post(`${origin}/api/auth/sign-in/email`, {
+    data: { email: user.email, password: user.password },
+    // A browser sends its origin with this POST; Better Auth checks it.
+    headers: { origin },
+  })
+  if (!res.ok()) throw new Error(`sign in ${user.id}: ${res.status()} ${await res.text()}`)
+  const cookies = await context.cookies(origin)
+  if (!cookies.some((cookie) => cookie.name === "better-auth.session_token")) {
+    throw new Error(`sign in ${user.id}: no better-auth.session_token cookie in the browser context`)
+  }
+}
+
+// One password per worker process: hashing is slow on purpose, and every
+// test user is deleted after its test anyway.
+const testPassword = randomBytes(18).toString("base64url")
+let testPasswordHash: Promise<string> | undefined
+
+export const test = base.extend<TestFixtures>({
+  // The fixture callbacks are named `provide`, not `use`, so the React hooks lint rule leaves them alone.
+  testUser: async ({}, provide) => {
+    const runId = process.env.E2E_RUN_ID
+    if (!runId) throw new Error("E2E_RUN_ID is not set; run through `npm run test:e2e`.")
+    const uuid = randomUUID()
+    const id = `${TEST_USER_PREFIX}${runId}_${uuid}`
+    const user: TestUser = {
+      id,
+      name: `E2E ${uuid.slice(0, 8)}`,
+      email: `${id}@example.test`,
+      password: testPassword,
+    }
+    // Better Auth's own hashing, so its email sign-in accepts the password.
+    testPasswordHash ??= hashPassword(testPassword)
+    const hash = await testPasswordHash
+    const db = sql()
+    try {
+      await db.transaction([
+        db`insert into auth_users (id, name, email, email_verified)
+           values (${id}, ${user.name}, ${user.email}, true)`,
+        // Better Auth's email-and-password account: provider "credential",
+        // whose account id is the user id.
+        db`insert into auth_accounts (id, account_id, provider_id, user_id, password)
+           values (${randomUUID()}, ${id}, 'credential', ${id}, ${hash})`,
+      ])
+      await provide(user)
+    } finally {
+      await sweep(id)
+    }
+  },
+
+  // Signs the browser context in as the test user before any page opens,
+  // through the app's normal email sign-in, so the session cookie lands in
+  // the context.
+  context: async ({ context, testUser }, provide) => {
+    await signIn(context, testUser)
+    await provide(context)
+  },
+
+  api: async ({ playwright, testUser }, provide) => {
+    const key = `mt_${randomBytes(32).toString("base64url")}`
+    await sql()`
+      insert into api_keys (user_id, name, prefix, hash)
+      values (${testUser.id}, 'e2e test', ${key.slice(0, 8)},
+              ${createHash("sha256").update(key).digest("hex")})`
+    const api = await playwright.request.newContext({
+      baseURL: baseUrl(),
+      extraHTTPHeaders: { authorization: `Bearer ${key}` },
+    })
+    try {
+      await provide(api)
+    } finally {
+      // The key goes with the test user.
+      await api.dispose()
+    }
+  },
 
   failOnConsoleErrors: [
     async ({ context }, provide) => {
@@ -222,7 +246,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
     }
   },
 
-  startLogin: async ({ request }, provide) => {
+  startLogin: async ({ request, testUser }, provide) => {
     const started: StartedLogin[] = []
     await provide(async ({ replacesKey } = {}) => {
       const machineName = `${E2E_PREFIX} ${randomKey()}`
@@ -239,7 +263,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       const hash = createHash("sha256").update(login.device_secret).digest("hex")
       await db.transaction([
         db`delete from cli_logins where device_secret_hash = ${hash}`,
-        db`delete from api_keys where user_id = ${devUserId()}
+        db`delete from api_keys where user_id = ${testUser.id}
            and name = ${`mt on ${login.machineName}`}`,
       ])
     }

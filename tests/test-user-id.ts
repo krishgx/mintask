@@ -2,15 +2,16 @@ import { randomUUID } from "node:crypto"
 
 import { inject } from "vitest"
 
+import { TEST_USER_PREFIX } from "./test-users"
+
+export { TEST_USER_PREFIX }
+
 declare module "vitest" {
   export interface ProvidedContext {
     /** Set by `tests/api/global-cleanup.ts`; absent in suites without it. */
     testRunId?: string
   }
 }
-
-/** Every test user id starts with this; real user ids never do. */
-export const TEST_USER_PREFIX = "test_"
 
 /**
  * A fresh fake user id for a test. Inside a run with the global cleanup it is

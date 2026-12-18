@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { ghostExit, installInputModality, isKeyboardIntent, prefersReducedMotion, viewTransition } from "./motion"
+import {
+  ghostExit,
+  installInputModality,
+  isKeyboardIntent,
+  isRecentKeyboardIntent,
+  markKeyboardCause,
+  prefersReducedMotion,
+  viewTransition,
+} from "./motion"
 
 describe("ghostExit keyboard intent", () => {
   /** A document whose last input was the keyboard; returns its keydown listener. */
@@ -43,6 +51,22 @@ describe("ghostExit keyboard intent", () => {
     ghostExit(list, "a")
 
     expect(list.querySelector).not.toHaveBeenCalled()
+  })
+
+  it("markKeyboardCause keeps a slow keyboard save instant unless the user switched to pointer", () => {
+    const keydown = keyboardDocument()
+    vi.spyOn(performance, "now").mockReturnValue(1_000)
+    keydown({ key: "Enter" })
+    vi.spyOn(performance, "now").mockReturnValue(3_500)
+    expect(isRecentKeyboardIntent(3_500)).toBe(false)
+
+    markKeyboardCause()
+    expect(isRecentKeyboardIntent(3_500)).toBe(true)
+
+    document.documentElement.dataset.mtInput = "pointer"
+    vi.spyOn(performance, "now").mockReturnValue(4_000)
+    markKeyboardCause()
+    expect(isRecentKeyboardIntent(4_000)).toBe(false)
   })
 })
 

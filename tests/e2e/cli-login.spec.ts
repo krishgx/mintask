@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { devUserId, expect, lockDevUserLimits, sql, test } from "./fixtures"
+import { expect, sql, test } from "./fixtures"
 
 /*
  * The whole browser login, end to end (CLI login spec, piece P6): the real
@@ -12,43 +12,22 @@ import { devUserId, expect, lockDevUserLimits, sql, test } from "./fixtures"
  * HOME, the page opens the link it prints, types the code and approves, and the issued key
  * then works with `mt status` and shows in the API keys dialog.
  *
- * MINTASK_MACHINE_NAME names the machine "[e2e] <random>", so the key is
- * `mt on [e2e] …` and global-setup.ts sweeps any key a crashed run leaves.
- * The test itself still deletes the key and its login by the key's hash from
- * the temporary config file. Like device.spec.ts, this runs serially in the desktop project only, since
- * it adds a key to the one shared dev user.
+ * Each test signs in as its own throwaway user (cleaned up afterwards), so
+ * this spec runs in parallel across desktop and phone.
  */
-
-test.describe.configure({ mode: "serial" })
-
-let releaseLimits: (() => void) | undefined
-
-test.beforeAll(async ({}, testInfo) => {
-  test.skip(testInfo.project.name !== "desktop", "per-user limits: desktop only")
-  // device.spec.ts fills the key cap; wait until no file is using the per-user limits.
-  testInfo.setTimeout(300_000)
-  releaseLimits = await lockDevUserLimits(280_000)
-})
-test.afterAll(() => {
-  releaseLimits?.()
-  releaseLimits = undefined
-})
 
 const BIN = path.resolve(__dirname, "../../bin/mt.mjs")
 
 type Run = { code: number | null; stdout: string; stderr: string }
 
-/** The machine name `mt login` sends; the "[e2e]" prefix lets global-setup.ts sweep leftovers. */
-const MACHINE = `[e2e] ${Math.random().toString(36).slice(2, 10)}`
-
 /** A clean env for `mt`: no MINTASK_* settings leak in from the test run, except the machine name. */
-function mtEnv(home: string): NodeJS.ProcessEnv {
-  return { PATH: process.env.PATH ?? "", HOME: home, NODE_ENV: "test", MINTASK_MACHINE_NAME: MACHINE }
+function mtEnv(home: string, machine: string): NodeJS.ProcessEnv {
+  return { PATH: process.env.PATH ?? "", HOME: home, NODE_ENV: "test", MINTASK_MACHINE_NAME: machine }
 }
 
-function mt(home: string, args: string[]): Promise<Run> {
+function mt(home: string, machine: string, args: string[]): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const child = spawn("node", [BIN, ...args], { env: mtEnv(home) })
+    const child = spawn("node", [BIN, ...args], { env: mtEnv(home, machine) })
     let stdout = ""
     let stderr = ""
     child.stdout.on("data", (chunk) => (stdout += chunk))
@@ -58,15 +37,19 @@ function mt(home: string, args: string[]): Promise<Run> {
   })
 }
 
-test("mt login in the browser: approve, then mt status works and the key shows in the dialog", async ({ page }) => {
+test("mt login in the browser: approve, then mt status works and the key shows in the dialog", async ({
+  page,
+  testUser,
+}) => {
   test.setTimeout(120_000)
   const server = process.env.E2E_BASE_URL!
+  const machine = `[e2e] ${Math.random().toString(36).slice(2, 10)}`
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "mt-e2e-home-"))
   let child: ChildProcess | undefined
   let keyHash: string | undefined
 
   try {
-    child = spawn("node", [BIN, "login", "--json", "--no-browser", "--server", server], { env: mtEnv(home) })
+    child = spawn("node", [BIN, "login", "--json", "--no-browser", "--server", server], { env: mtEnv(home, machine) })
     let stdout = ""
     let stderr = ""
     child.stderr!.on("data", (chunk) => (stderr += chunk))
@@ -101,7 +84,7 @@ test("mt login in the browser: approve, then mt status works and the key shows i
     await page.getByRole("button", { name: "Continue" }).click()
     await expect(page.getByRole("heading", { name: "Approve this login?" })).toBeVisible()
     await expect(page.getByText(started.login_code, { exact: true })).toBeVisible()
-    await expect(page.getByText(`A computer calling itself ${MACHINE} wants to sign in to mt`)).toBeVisible()
+    await expect(page.getByText(`A computer calling itself ${machine} wants to sign in to mt`)).toBeVisible()
     await page.getByRole("button", { name: "Approve" }).click()
     await expect(page.getByRole("heading", { name: "Login approved" })).toBeVisible()
 
@@ -111,7 +94,7 @@ test("mt login in the browser: approve, then mt status works and the key shows i
     expect(lines).toHaveLength(2)
     const done = JSON.parse(lines[1]) as { event: string; server: string; key_name: string; default: boolean }
     expect(done).toMatchObject({ event: "logged_in", server, default: true, replaced_old_key: false })
-    expect(done.key_name).toBe(`mt on ${MACHINE}`)
+    expect(done.key_name).toBe(`mt on ${machine}`)
     expect(stdout + stderr).not.toMatch(/mt_[A-Za-z0-9_-]{8,}/)
 
     // The key was saved for this server; only its hash and prefix leave this file.
@@ -125,7 +108,7 @@ test("mt login in the browser: approve, then mt status works and the key shows i
     keyHash = createHash("sha256").update(saved.api_key).digest("hex")
     const prefix = saved.api_key.slice(0, 8)
 
-    const status = await mt(home, ["status", "--server", server])
+    const status = await mt(home, machine, ["status", "--server", server])
     expect(status.code, status.stderr).toBe(0)
     expect(status.stdout).toContain(done.key_name)
     expect(status.stdout + status.stderr).not.toMatch(/mt_[A-Za-z0-9_-]{8,}/)
@@ -142,7 +125,7 @@ test("mt login in the browser: approve, then mt status works and the key shows i
     await expect(rows).toHaveCount(1)
 
     // Logout revokes the key on the server.
-    const logout = await mt(home, ["logout", "--server", server])
+    const logout = await mt(home, machine, ["logout", "--server", server])
     expect(logout.code, logout.stderr).toBe(0)
     expect(logout.stderr).toBe("")
     const [row] = await sql()`select revoked_at from api_keys where hash = ${keyHash}`
@@ -153,8 +136,8 @@ test("mt login in the browser: approve, then mt status works and the key shows i
       const db = sql()
       await db.transaction([
         db`delete from cli_logins where api_key_id in
-           (select id from api_keys where hash = ${keyHash} and user_id = ${devUserId()})`,
-        db`delete from api_keys where hash = ${keyHash} and user_id = ${devUserId()}`,
+           (select id from api_keys where hash = ${keyHash} and user_id = ${testUser.id})`,
+        db`delete from api_keys where hash = ${keyHash} and user_id = ${testUser.id}`,
       ])
     }
     fs.rmSync(home, { recursive: true, force: true })

@@ -1,7 +1,7 @@
 import { randomInt } from "node:crypto"
 
 import { modelShortName } from "../../src/lib/tickets/model-provider"
-import { E2E_PREFIX, expect, test, type SeedTicket } from "./fixtures"
+import { E2E_PREFIX, expect, signIn, test, type SeedTicket } from "./fixtures"
 import type { Page } from "@playwright/test"
 
 /*
@@ -75,12 +75,17 @@ test("check 1: cards are sorted by last activity", async ({ page, makeProject, m
   expect(await order()).toEqual([older.name, newer.name])
 })
 
-test("check 2: a load error shows the error state and Try again loads the projects", async ({ browser, makeProject }) => {
+test("check 2: a load error shows the error state and Try again loads the projects", async ({
+  browser,
+  makeProject,
+  testUser,
+}) => {
   const project = await makeProject()
   // Chrome logs every aborted request as a console error, which the shared
   // console check would count. This test uses its own context and runs the
   // same check, allowing only the aborted requests it causes on purpose.
   const context = await browser.newContext()
+  await signIn(context, testUser)
   const errors: string[] = []
   context.on("console", (message) => {
     if (message.type() !== "error") return

@@ -73,6 +73,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { compareBoardOrder } from "@/hooks/use-tickets"
+import { isKeyboardIntent, markKeyboardCause } from "@/lib/motion"
 import { blockerRefusalMessage } from "@/lib/tickets/blocker-candidates"
 import { blockerLists } from "@/lib/tickets/board-blockers"
 import { projectPath } from "@/lib/tickets/project-routes"
@@ -516,6 +517,7 @@ function TicketDetailBody({
     { retry = true }: { retry?: boolean } = {}
   ): Promise<TicketActionResult<TicketDTO> | null> {
     const seq = ++saveSeq.current
+    const keyboard = isKeyboardIntent()
     // The pre-save values of the optimistic fields, to roll back on failure.
     const previous = optimistic
       ? (Object.fromEntries(
@@ -535,6 +537,7 @@ function TicketDetailBody({
     }
     if (response?.ok) {
       const saved = response.data
+      if (keyboard) markKeyboardCause()
       setTicket(() => saved)
       onTicketSaved(saved)
       const failed = unsaved.current
@@ -659,6 +662,7 @@ function TicketDetailBody({
   const [confirmOpen, setConfirmOpen] = useState(false)
   async function runDelete() {
     const seq = ++saveSeq.current
+    const keyboard = isKeyboardIntent()
     setSave({ state: "saving" })
     let response: TicketActionResult<string> | null = null
     try {
@@ -667,6 +671,7 @@ function TicketDetailBody({
       response = null
     }
     if (response?.ok) {
+      if (keyboard) markKeyboardCause()
       setSave({ state: "idle" })
       onTicketDeleted(ticket)
       return

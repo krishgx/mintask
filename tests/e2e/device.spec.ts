@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto"
 
 import type { Page } from "@playwright/test"
-import { devUserId, E2E_PREFIX, expect, lockDevUserLimits, sql, test } from "./fixtures"
+import { E2E_PREFIX, expect, sql, test } from "./fixtures"
 
 /*
  * The /device approval page for `mt login` (CLI login spec, piece P2, and
@@ -9,37 +9,12 @@ import { devUserId, E2E_PREFIX, expect, lockDevUserLimits, sql, test } from "./f
  * Logins are seeded through the public start endpoint; the database is only
  * touched to set up expiry, the wrong-code limit and the key cap.
  *
- * The wrong-code limit and the key cap are per user, and every browser test
- * runs as the one dev user, so this file runs serially in the desktop project
- * only; phone width and dark mode are covered by resizing inside the tests.
- * The signed-out redirect cannot run here: local dev skips sign-in.
+ * Each test signs in as its own throwaway user, so per-user limits never
+ * collide and these tests run in parallel across desktop and phone.
+ * The signed-out redirect belongs to AGI-100 (local dev skips sign-in without a session).
  */
 
-test.describe.configure({ mode: "serial" })
-
 const SHOTS = process.env.DEVICE_SHOTS_DIR
-
-async function clearMisses() {
-  await sql()`delete from limit_counters where key = ${`code-miss:${devUserId()}`}`
-}
-
-let releaseLimits: (() => void) | undefined
-
-test.beforeAll(async ({}, testInfo) => {
-  test.skip(testInfo.project.name !== "desktop", "per-user limits: desktop only")
-  // Waits while another file (or a repeat of this one) uses the per-user limits.
-  testInfo.setTimeout(300_000)
-  releaseLimits = await lockDevUserLimits(280_000)
-  await clearMisses()
-})
-test.afterAll(async () => {
-  try {
-    if (releaseLimits) await clearMisses()
-  } finally {
-    releaseLimits?.()
-    releaseLimits = undefined
-  }
-})
 
 /** Screenshots at 1280 and 390, light and dark, when DEVICE_SHOTS_DIR is set. */
 async function shoot(page: Page, name: string) {
@@ -178,13 +153,13 @@ test("deny: mt is refused and the code then shows denied", async ({ page, startL
   await expect(page.getByRole("heading", { name: "Login denied" })).toBeVisible()
 })
 
-test("confirm names the key a repeat login replaces", async ({ page, startLogin }) => {
+test("confirm names the key a repeat login replaces", async ({ page, startLogin, testUser }) => {
   const key = `mt_${randomBytes(32).toString("base64url")}`
   const name = `${E2E_PREFIX} old key ${randomBytes(3).toString("hex")}`
   const db = sql()
   const [row] = await db`
     insert into api_keys (user_id, name, prefix, hash)
-    values (${devUserId()}, ${name}, ${key.slice(0, 8)}, ${createHash("sha256").update(key).digest("hex")})
+    values (${testUser.id}, ${name}, ${key.slice(0, 8)}, ${createHash("sha256").update(key).digest("hex")})
     returning id`
   try {
     const login = await startLogin({ replacesKey: key })
@@ -212,47 +187,37 @@ test("not found: an unknown code offers the input to try again", async ({ page, 
   const login = await startLogin()
   await typeCode(page, login.login_code)
   await expect(page.getByRole("heading", { name: "Approve this login?" })).toBeVisible()
-  await clearMisses()
 })
 
-test("too many tries: wrong codes lock the page for a while", async ({ page, startLogin }) => {
+test("too many tries: wrong codes lock the page for a while", async ({ page, startLogin, testUser }) => {
   const login = await startLogin()
   // Fill this user's wrong-code window (10 minutes, aligned) up to the limit.
   await sql()`
     insert into limit_counters (key, window_start, count)
-    values (${`code-miss:${devUserId()}`}, to_timestamp(floor(extract(epoch from now()) / 600) * 600), 10)
+    values (${`code-miss:${testUser.id}`}, to_timestamp(floor(extract(epoch from now()) / 600) * 600), 10)
     on conflict (key, window_start) do update set count = 10`
-  try {
-    await openWithCode(page, login.login_code)
-    await expect(page.getByRole("heading", { name: "Too many tries" })).toBeVisible()
-  } finally {
-    await clearMisses()
-  }
+  await openWithCode(page, login.login_code)
+  await expect(page.getByRole("heading", { name: "Too many tries" })).toBeVisible()
 })
 
-test("key limit: at 20 active keys the page asks to revoke one instead of approving", async ({ page, startLogin }) => {
+test("key limit: at 20 active keys the page asks to revoke one instead of approving", async ({
+  page,
+  startLogin,
+  testUser,
+}) => {
   const login = await startLogin()
   const db = sql()
-  const [{ active }] = await db`
-    select count(*)::int as active from api_keys where user_id = ${devUserId()} and revoked_at is null`
-  // A margin of 5, so keys another test revokes meanwhile cannot drop us below the cap.
-  const fillers = Math.max(0, 20 - (active as number) + 5)
-  const ids: string[] = []
-  try {
-    for (let i = 0; i < fillers; i++) {
+  await db.transaction(
+    Array.from({ length: 20 }, (_, i) => {
       const key = `mt_${randomBytes(32).toString("base64url")}`
-      const [row] = await db`
+      return db`
         insert into api_keys (user_id, name, prefix, hash)
-        values (${devUserId()}, ${`${E2E_PREFIX} filler ${i}`}, ${key.slice(0, 8)},
-                ${createHash("sha256").update(key).digest("hex")})
-        returning id`
-      ids.push(row.id as string)
-    }
-    await openWithCode(page, login.login_code)
-    await expect(page.getByText(/You have reached the limit of 20 active API keys/)).toBeVisible()
-    await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0)
-    await expect(page.getByRole("button", { name: "Deny" })).toBeVisible()
-  } finally {
-    if (ids.length > 0) await db`delete from api_keys where id = any(${ids})`
-  }
+        values (${testUser.id}, ${`${E2E_PREFIX} filler ${i}`}, ${key.slice(0, 8)},
+                ${createHash("sha256").update(key).digest("hex")})`
+    })
+  )
+  await openWithCode(page, login.login_code)
+  await expect(page.getByText(/You have reached the limit of 20 active API keys/)).toBeVisible()
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Deny" })).toBeVisible()
 })
