@@ -110,6 +110,7 @@ JSON shapes:
 
 - `mt list --json` and `mt ready --json` give `{ "tickets": [ ticket, ... ] }`.
 - `mt show --json` gives `{ "ticket", "parent", "children", "blockers", "blocks", "notes" }`. `blockers` are the tickets it waits on, and `blocks` the tickets waiting on it.
+- A note has `id`, `author`, `text`, `model` and `created_at`. Its words are in `text`; only tickets have a `body`.
 - `mt projects --json` gives `{ "projects": [ { "key", "name", ... } ] }`.
 - A ticket has `key`, `project`, `number`, `ref`, `kind`, `title`, `body`, `status`, `priority`, `due_date`, `milestone`, `parent`, `blocked_by` (blocker ids), `blocked` (true or false), `brief_path`, `pr_url`, `created_at`, `updated_at`, `done_at`, `progress`, `child_count` and `note_count`.
 

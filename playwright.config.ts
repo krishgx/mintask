@@ -24,7 +24,8 @@ export default defineConfig({
   workers: 3,
   timeout: 60_000,
   expect: { timeout: 15_000 },
-  reporter: [["line"]],
+  // On GitHub, failures also show on the pull request's changed lines.
+  reporter: process.env.CI ? [["line"], ["github"]] : [["line"]],
   outputDir: `./test-results/run-${process.env.E2E_RUN_ID}`,
   use: {
     baseURL: process.env.E2E_BASE_URL,

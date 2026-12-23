@@ -5,7 +5,6 @@ import { z } from "zod"
 
 import { getDb } from "@/db"
 import { apiKeys, authUsers, cliLogins, limitCounters } from "@/db/schema"
-import { devBypassUserId } from "@/lib/auth/dev-bypass"
 import {
   isTicketError,
   isUniqueViolation,
@@ -52,7 +51,7 @@ export const MAX_POLL_INTERVAL_SECONDS = 60
 /** Network jitter allowance: a poll this much early is not slow_down. */
 const POLL_SLACK_SECONDS = 1
 const START_LIMIT = 10
-/** Local development (sign-in skipped) runs many tests from one IP. */
+/** The browser and CLI tests start many logins from one address, under `next dev`. */
 const DEV_START_LIMIT = 200
 export const CODE_MISS_LIMIT = 10
 const LIMIT_WINDOW_SECONDS = 600
@@ -144,6 +143,15 @@ export function requesterLocation(headers: Headers) {
   }
 }
 
+/**
+ * Logins one address may start per window. The higher limit needs `next dev`
+ * off Vercel, the same condition as the dev bypass (dev-bypass.ts): a deployed
+ * or self-hosted server always runs with NODE_ENV "production".
+ */
+export function startLimit() {
+  return process.env.NODE_ENV === "development" && !process.env.VERCEL ? DEV_START_LIMIT : START_LIMIT
+}
+
 export async function startCliLogin(
   input: CliLoginStartInput,
   { headers, origin }: { headers: Headers; origin: string }
@@ -151,7 +159,6 @@ export async function startCliLogin(
   const db = getDb()
   const ipHash = sha256(clientIp(headers))
   const location = requesterLocation(headers)
-  const limit = devBypassUserId() ? DEV_START_LIMIT : START_LIMIT
 
   await db.batch([
     db.delete(cliLogins).where(lt(cliLogins.expiresAt, EXPIRED_GRACE)),
@@ -164,7 +171,7 @@ export async function startCliLogin(
         )
       ),
   ])
-  const hit = await hitLimit(`login-start:${ipHash}`, limit, LIMIT_WINDOW_SECONDS)
+  const hit = await hitLimit(`login-start:${ipHash}`, startLimit(), LIMIT_WINDOW_SECONDS)
   if (!hit.allowed) {
     throw new TicketError(
       "rate_limited",

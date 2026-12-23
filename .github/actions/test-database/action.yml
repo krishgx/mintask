@@ -1,0 +1,77 @@
+# Makes the throwaway test database one CI job runs against: a Neon branch in
+# the CI-only project, emptied and rebuilt from every migration, so each job
+# also proves that the migrations apply from scratch. The job deletes the
+# branch when it ends; it expires on its own after two hours if that never runs.
+
+name: Test database
+description: Create a Neon branch for this job and apply every migration to it
+
+inputs:
+  project_id:
+    description: The Neon project used for CI alone
+    required: true
+  api_key:
+    description: A Neon API key scoped to that project
+    required: true
+  name:
+    description: Tells apart the branches of one run
+    required: true
+
+outputs:
+  url:
+    description: Pooled connection string
+    value: ${{ steps.retry.outputs.db_url_pooled || steps.create.outputs.db_url_pooled }}
+  branch_id:
+    description: Branch to delete when the job ends
+    value: ${{ steps.retry.outputs.branch_id || steps.create.outputs.branch_id }}
+
+runs:
+  using: composite
+  steps:
+    - name: Pick the branch name and expiry
+      id: branch
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+      run: |
+        echo "name=ci/run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$NAME" >> "$GITHUB_OUTPUT"
+        echo "expires=$(date -u --date '+2 hours' +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+
+    - name: Create a Neon branch
+      id: create
+      continue-on-error: true
+      uses: neondatabase/create-branch-action@v6
+      with:
+        project_id: ${{ inputs.project_id }}
+        api_key: ${{ inputs.api_key }}
+        branch_name: ${{ steps.branch.outputs.name }}
+        expires_at: ${{ steps.branch.outputs.expires }}
+
+    # Neon refuses a change (423 Locked) while another job's change to the same
+    # project is still running, and says to try again. By name, so a branch the
+    # first try did create is reused.
+    - name: Wait for other jobs' Neon changes
+      if: steps.create.outcome == 'failure'
+      shell: bash
+      run: sleep $((20 + RANDOM % 20))
+
+    - name: Create a Neon branch (second try)
+      id: retry
+      if: steps.create.outcome == 'failure'
+      uses: neondatabase/create-branch-action@v6
+      with:
+        project_id: ${{ inputs.project_id }}
+        api_key: ${{ inputs.api_key }}
+        branch_name: ${{ steps.branch.outputs.name }}
+        expires_at: ${{ steps.branch.outputs.expires }}
+
+    - name: Empty the branch and apply every migration
+      shell: bash
+      env:
+        DATABASE_URL_UNPOOLED: ${{ steps.retry.outputs.db_url || steps.create.outputs.db_url }}
+      run: |
+        psql "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 \
+          -c "drop schema if exists drizzle cascade" \
+          -c "drop schema public cascade" \
+          -c "create schema public"
+        npx drizzle-kit migrate

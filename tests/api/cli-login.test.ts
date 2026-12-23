@@ -13,6 +13,7 @@ import {
   denyCliLogin,
   getCliLogin,
   keyNameFor,
+  startLimit,
 } from "@/lib/tickets/server/cli-login"
 import { CLIENT_IP_HEADERS, clientIp, hitLimit, refundLimit } from "@/lib/tickets/server/rate-limit"
 
@@ -434,6 +435,19 @@ describe("browser login (cli-login)", () => {
     })
   })
 
+  it("allows more started logins only under `next dev` off Vercel", () => {
+    const limitIn = (nodeEnv: string, vercel: string) => {
+      vi.stubEnv("NODE_ENV", nodeEnv)
+      vi.stubEnv("VERCEL", vercel)
+      return startLimit()
+    }
+    expect(limitIn("development", "")).toBe(200)
+    expect(limitIn("development", "1")).toBe(10)
+    expect(limitIn("production", "")).toBe(10)
+    expect(limitIn("production", "1")).toBe(10)
+    expect(limitIn("test", "")).toBe(10)
+  })
+
   it("reads the client IP from x-real-ip, x-vercel-forwarded-for, then x-forwarded-for, only on Vercel", () => {
     // Better Auth reads the same list, so both limits see one client IP.
     expect(CLIENT_IP_HEADERS).toEqual(["x-real-ip", "x-vercel-forwarded-for", "x-forwarded-for"])
@@ -474,6 +488,9 @@ describe("browser login (cli-login)", () => {
   it("refunds the window a hit was charged to, even after the next window has begun", async () => {
     const key = `refund-test:${freshIp()}`
     limitKeys.push(key)
+    // Shorter than the real 10 minutes, so the charged window stays young enough
+    // that a login started by another suite never sweeps it away (startCliLogin).
+    const windowSeconds = 240
     const counts = async () =>
       (
         await getDb()
@@ -482,17 +499,17 @@ describe("browser login (cli-login)", () => {
           .where(eq(limitCounters.key, key))
           .orderBy(limitCounters.windowStart)
       ).map((row) => row.count)
-    await hitLimit(key, 10, 600)
-    const charged = await hitLimit(key, 10, 600)
+    await hitLimit(key, 10, windowSeconds)
+    const charged = await hitLimit(key, 10, windowSeconds)
     if (!charged.allowed) throw new Error("expected the hit to be allowed")
     // The lookup took long enough for the next window to begin: move the
     // charged window into the past and count one hit in the new window.
     await getDb()
       .update(limitCounters)
-      .set({ windowStart: sql`${limitCounters.windowStart} - interval '10 minutes'` })
+      .set({ windowStart: sql`${limitCounters.windowStart} - make_interval(secs => ${windowSeconds})` })
       .where(eq(limitCounters.key, key))
-    const past = new Date(charged.windowStart.getTime() - 600_000)
-    await hitLimit(key, 10, 600)
+    const past = new Date(charged.windowStart.getTime() - windowSeconds * 1000)
+    await hitLimit(key, 10, windowSeconds)
     expect(await counts()).toEqual([2, 1])
     await refundLimit(key, past)
     expect(await counts()).toEqual([1, 1])
