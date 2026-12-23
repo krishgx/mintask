@@ -12,7 +12,9 @@ export default defineConfig({
     environment: "node",
     include: ["src/**/*.test.ts", "tests/api/**/*.test.ts"],
     globalSetup: ["./tests/api/global-cleanup.ts"],
-    testTimeout: 30_000,
+    // Only stops a hung test: the longest ones make about 20 requests in a row,
+    // each several round trips to a database that may be far away.
+    testTimeout: 60_000,
     hookTimeout: 60_000,
   },
 })

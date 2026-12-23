@@ -1,16 +1,21 @@
 # Checks every pull request to main must pass before it merges (AGI-75).
 #
 # - `static`: lint, typecheck and build; needs no settings or database.
-# - `test`: the unit and API tests (`npm test`) against a Neon branch made for
-#   this run only, in a Neon project used for CI alone (never production). The
-#   branch is emptied and rebuilt from every migration in the pull request, so
-#   the run also checks that the migrations apply from scratch. It is deleted at
-#   the end, and expires on its own after two hours if the delete never runs.
+# - `test`: the unit and API tests (`npm test`).
+# - `app`: the `mt` tests (`npm run test:cli`) and the browser tests
+#   (`npm run test:e2e`, split in shards), side by side, each against its own
+#   `next dev`. DEV_AUTH_USER_ID is never set here, so nothing skips sign-in.
+# - `app-result`: one check that passes only when every `app` job did, so the
+#   number of shards can change without changing the required checks.
+#
+# `test` and `app` jobs each get their own database: a Neon branch made for
+# that job, in a Neon project used for CI alone (never production). See
+# .github/actions/test-database.
 #
 # Needs the repository variable NEON_PROJECT_ID (the CI project) and the
 # repository secret NEON_API_KEY, a key scoped to that project only, so it can
 # never reach production. Pull requests from forks get no secrets, so their
-# `test` job fails; that is intended (never switch this to pull_request_target).
+# `test` and `app` jobs fail; that is intended (never switch this to pull_request_target).
 
 name: CI
 
@@ -58,38 +63,104 @@ jobs:
           cache: npm
       - run: npm ci
 
-      - name: Pick the branch expiry
-        id: expiry
-        run: echo "at=$(date -u --date '+2 hours' +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
-
-      - name: Create a Neon branch for this run
-        id: neon
-        uses: neondatabase/create-branch-action@v6
+      - uses: ./.github/actions/test-database
+        id: database
         with:
           project_id: ${{ vars.NEON_PROJECT_ID }}
           api_key: ${{ secrets.NEON_API_KEY }}
-          branch_name: ci/run-${{ github.run_id }}-${{ github.run_attempt }}
-          expires_at: ${{ steps.expiry.outputs.at }}
-
-      - name: Empty the branch and apply every migration
-        env:
-          DATABASE_URL_UNPOOLED: ${{ steps.neon.outputs.db_url }}
-        run: |
-          psql "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 \
-            -c "drop schema if exists drizzle cascade" \
-            -c "drop schema public cascade" \
-            -c "create schema public"
-          npx drizzle-kit migrate
+          name: test
 
       - name: Run the unit and API tests
         env:
-          DATABASE_URL: ${{ steps.neon.outputs.db_url_pooled }}
+          DATABASE_URL: ${{ steps.database.outputs.url }}
         run: npm test
 
       - name: Delete the Neon branch
-        if: always() && steps.neon.outputs.branch_id != ''
+        if: always() && steps.database.outputs.branch_id != ''
+        # A busy project may refuse this; the branch then expires by itself.
+        continue-on-error: true
         uses: neondatabase/delete-branch-action@v3
         with:
           project_id: ${{ vars.NEON_PROJECT_ID }}
           api_key: ${{ secrets.NEON_API_KEY }}
-          branch: ${{ steps.neon.outputs.branch_id }}
+          branch: ${{ steps.database.outputs.branch_id }}
+
+  app:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: cli, name: CLI tests }
+          - { id: browser-1, name: Browser tests (1 of 3), shard: 1/3 }
+          - { id: browser-2, name: Browser tests (2 of 3), shard: 2/3 }
+          - { id: browser-3, name: Browser tests (3 of 3), shard: 3/3 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+
+      - name: Install the test browser
+        if: matrix.shard
+        run: npx playwright install --with-deps chromium
+
+      - uses: ./.github/actions/test-database
+        id: database
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+          name: ${{ matrix.id }}
+
+      - name: Run the CLI tests
+        if: matrix.id == 'cli'
+        env:
+          DATABASE_URL: ${{ steps.database.outputs.url }}
+        run: |
+          npm run dev > dev-server.log 2>&1 &
+          curl --silent --output /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://localhost:3002/sign-in
+          npm run test:cli
+
+      # Playwright starts the dev server itself.
+      - name: Run the browser tests
+        if: matrix.shard
+        env:
+          DATABASE_URL: ${{ steps.database.outputs.url }}
+        run: npm run test:e2e -- --shard=${{ matrix.shard }}
+
+      - name: Keep the server log and browser traces of a failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.id }}-failure
+          path: |
+            dev-server.log
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Delete the Neon branch
+        if: always() && steps.database.outputs.branch_id != ''
+        # A busy project may refuse this too; the branch then expires by itself.
+        continue-on-error: true
+        uses: neondatabase/delete-branch-action@v3
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+          branch: ${{ steps.database.outputs.branch_id }}
+
+  app-result:
+    name: CLI and browser tests
+    needs: app
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every CLI and browser job passed
+        env:
+          RESULT: ${{ needs.app.result }}
+        run: test "$RESULT" = success

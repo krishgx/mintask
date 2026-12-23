@@ -61,7 +61,9 @@ function mt(args: string[], opts: Opts = {}) {
   return new Promise<Result>((resolve) => {
     const child = execFile("node", [BIN, ...args], { env, timeout: 30_000 }, (error, stdout, stderr) => {
       const code = error ? ((error as { code?: number }).code ?? 1) : 0
-      resolve({ code: typeof code === "number" ? code : 1, stdout, stderr })
+      // Killed by the timeout above: say so, since `mt` itself printed nothing.
+      const reason = error?.killed ? `${stderr}(no answer in 30 seconds, killed by the test)` : stderr
+      resolve({ code: typeof code === "number" ? code : 1, stdout, stderr: reason })
     })
     child.stdin?.end(opts.stdin ?? "")
   })

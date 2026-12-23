@@ -11,7 +11,6 @@ import { E2E_PREFIX, expect, sql, test } from "./fixtures"
  *
  * Each test signs in as its own throwaway user, so per-user limits never
  * collide and these tests run in parallel across desktop and phone.
- * The signed-out redirect belongs to AGI-100 (local dev skips sign-in without a session).
  */
 
 const SHOTS = process.env.DEVICE_SHOTS_DIR
@@ -46,6 +45,22 @@ async function openWithCode(page: Page, code: string) {
   await expect(page.getByRole("heading", { name: "Sign in to mt" })).toBeVisible()
   await typeCode(page, code)
 }
+
+test("signed out: /device asks to sign in first, then comes back to the code form", async ({
+  page,
+  context,
+  testUser,
+}) => {
+  test.skip(Boolean(process.env.DEV_AUTH_USER_ID?.trim()), "DEV_AUTH_USER_ID skips sign-in on this server; CI runs this")
+  await context.clearCookies()
+  await page.goto("/device")
+  await expect(page).toHaveURL("/sign-in?redirect=%2Fdevice")
+  await page.getByLabel("Email").fill(testUser.email)
+  await page.getByLabel("Password", { exact: true }).fill(testUser.password)
+  await page.getByRole("button", { name: "Sign in", exact: true }).click()
+  await expect(page).toHaveURL("/device")
+  await expect(page.getByRole("heading", { name: "Sign in to mt" })).toBeVisible()
+})
 
 test("no site can frame the approval page (clickjacking)", async ({ request }) => {
   const res = await request.get("/device")

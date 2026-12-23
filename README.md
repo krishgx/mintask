@@ -353,10 +353,11 @@ Each key can be revoked at any time.
 | Command | What it does |
 |---|---|
 | `npm run dev` | Start the dev server. |
-| `npm run lint` | Run ESLint. |
+| `npm run lint` | Run ESLint, and check that no migration drops or renames a table or column unannounced. |
 | `npm run typecheck` | Generate Next.js route types, then type-check the whole app. |
 | `npm test` | Run unit and API tests. |
 | `npm run test:cli` | Run the `mt` tests against a running dev server (`http://localhost:3002`, or set `MT_TEST_SERVER`). |
+| `npm run test:e2e` | Run the browser tests (Playwright); starts a dev server when none is running. |
 | `npm run db:generate -- --name <what>` | Write a new migration from changes in `src/db/schema.ts`. |
 | `npm run db:migrate:dev` | Apply new migrations to the development database. |
 | `npm run db:migrate` | Apply new migrations to the database in `.env.local`. |
@@ -369,6 +370,7 @@ Never point it at production.
 1. Edit `src/db/schema.ts`.
 2. Run `npm run db:generate -- --name <what changed>` to write a migration into `drizzle/`.
 3. Read the generated SQL, then commit it together with the schema change.
+   Drop or rename a table or column only in a later release than the code that stops using it, with a `-- contract: <why it is safe>` comment above the statement; `npm run lint` checks for the comment.
 4. Run `npm run db:migrate:dev` to apply it to your development database.
 
 A development database created with the old `db:push` needs a one-time `npx dotenv -e .env.development.local -- node scripts/db-baseline.mjs` first.
